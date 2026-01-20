@@ -14,7 +14,7 @@ if defined PSVersionTable (
     powershell -NoProfile -Command "$OutputEncoding = [System.Text.Encoding]::GetEncoding(949); [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(949); [Console]::InputEncoding = [System.Text.Encoding]::GetEncoding(949)" >nul 2>&1
 )
 REM 코드 페이지 설정 (CMD에서도 작동)
-chcp 949 >nul 2>&1
+chcp 65001 >nul 2>&1
 
 setlocal enabledelayedexpansion
 

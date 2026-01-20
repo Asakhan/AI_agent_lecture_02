@@ -68,12 +68,14 @@ class ConversationSummaryError(Exception):
 try:
     from config.prompts import (
         RESEARCH_ASSISTANT_SYSTEM_MESSAGE,
+        RESEARCH_ASSISTANT_SYSTEM_MESSAGE_V2,
         RESEARCH_MODE_PROMPT,
         RESPONDING_MODE_PROMPT,
     )
 except ImportError:
     # config.prompts 모듈이 없는 경우를 위한 폴백
     RESEARCH_ASSISTANT_SYSTEM_MESSAGE = "당신은 도움이 되는 AI 어시스턴트입니다."
+    RESEARCH_ASSISTANT_SYSTEM_MESSAGE_V2 = "당신은 웹 검색 기능을 갖춘 전문 리서치 어시스턴트입니다."
     RESEARCH_MODE_PROMPT = "[리서치 모드] 깊이 있는 분석과 구조화된 정보를 제공해주세요."
     RESPONDING_MODE_PROMPT = "[일반 응답 모드] 명확하고 간결하게 답변해주세요."
 
@@ -106,6 +108,18 @@ except ImportError:
     SAVE_FORMAT: str = "%Y%m%d_%H%M%S"
     BASE_BACKOFF_SECONDS: int = 2
     MIN_MESSAGES_FOR_SUMMARY: int = 3
+
+# ============================================================================
+# 내부 모듈 임포트 (Part 1 기능)
+# ============================================================================
+
+try:
+    from src.search_agent import SearchAgent
+    from src.tools.tool_definitions import AVAILABLE_TOOLS
+except ImportError:
+    # Part 1 기능이 완성되지 않은 경우를 위한 폴백
+    SearchAgent = None
+    AVAILABLE_TOOLS = []
 
 # 환경변수 로드 (.env)
 load_dotenv()
@@ -142,27 +156,36 @@ class ConversationManager:
         state: 현재 대화 상태 ("idle", "responding", "researching")
     """
     
-    def __init__(self, system_message: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        system_message: Optional[str] = None,
+        enable_search: bool = True
+    ) -> None:
         """ConversationManager 초기화
         
         OpenAI API 클라이언트를 초기화하고, 대화 히스토리와 상태를 설정합니다.
         system_message가 None인 경우 기본 리서치 어시스턴트 시스템 메시지를 사용합니다.
+        enable_search가 True인 경우 웹 검색 기능을 활성화합니다.
         
         Args:
             system_message: 시스템 메시지 (선택적).
-                기본값은 RESEARCH_ASSISTANT_SYSTEM_MESSAGE (리서치 어시스턴트 역할).
+                기본값은 RESEARCH_ASSISTANT_SYSTEM_MESSAGE_V2 (웹 검색 기능 포함).
                 None이 아닌 값이 제공되면 해당 메시지를 사용합니다.
                 None이 제공되면 기본 리서치 어시스턴트 시스템 메시지를 사용합니다.
+            enable_search: 웹 검색 기능 활성화 여부 (기본값: True).
+                True인 경우 SearchAgent를 초기화하고 도구를 활성화합니다.
+                False인 경우 검색 기능을 사용하지 않습니다.
         
         Raises:
             APIKeyNotFoundError: OPENAI_API_KEY 환경변수가 설정되지 않은 경우
         
         Note:
             기존 코드와의 호환성을 위해 None도 허용하되, None일 경우 기본값을 사용합니다.
+            SearchAgent 초기화 실패 시에도 대화 기능은 정상적으로 동작합니다.
         """
-        # system_message가 None인 경우 기본 리서치 어시스턴트 메시지 사용
+        # system_message가 None인 경우 기본 리서치 어시스턴트 메시지 사용 (V2)
         if system_message is None:
-            system_message = RESEARCH_ASSISTANT_SYSTEM_MESSAGE
+            system_message = RESEARCH_ASSISTANT_SYSTEM_MESSAGE_V2
         
         # OpenAI API 클라이언트 초기화
         api_key: Optional[str] = os.getenv("OPENAI_API_KEY")
@@ -197,6 +220,29 @@ class ConversationManager:
             "content": system_message
         })
         logger.info(f"시스템 메시지 설정: {system_message[:50]}...")
+        
+        # 검색 기능 설정
+        self.enable_search = enable_search
+        self.search_agent: Optional[SearchAgent] = None
+        self.tools: Optional[List[dict]] = None
+        
+        if enable_search:
+            try:
+                if SearchAgent is not None:
+                    self.search_agent = SearchAgent()
+                    self.tools = AVAILABLE_TOOLS if AVAILABLE_TOOLS else []
+                    logger.info("검색 기능 활성화됨")
+                else:
+                    logger.warning("SearchAgent가 사용 불가능합니다. 검색 기능을 비활성화합니다.")
+                    self.enable_search = False
+            except Exception as e:
+                logger.warning(f"검색 기능 초기화 실패: {e}")
+                self.enable_search = False
+        
+        logger.info(
+            f"ConversationManager 초기화 완료 "
+            f"(search={'활성화' if self.enable_search else '비활성화'})"
+        )
     
     def determine_state(self, user_input: str) -> ConversationState:
         """사용자 입력을 기반으로 대화 상태를 판단합니다.
@@ -353,6 +399,154 @@ class ConversationManager:
             print(f"✗ {error_msg}")
             raise RuntimeError(error_msg)
     
+    def _call_api_with_tools(self) -> Any:
+        """
+        도구 정의를 포함하여 OpenAI API를 호출합니다.
+        
+        검색 기능이 활성화되어 있으면 tools 파라미터를 추가하여
+        LLM이 필요시 도구를 호출할 수 있도록 합니다.
+        
+        Returns:
+            OpenAI API 응답 객체
+            
+        Note:
+            - tool_choice="auto": LLM이 도구 사용 여부를 자동 판단
+            - tool_choice="required": 반드시 도구 사용
+            - tool_choice="none": 도구 사용 안 함
+        """
+        # API 호출 파라미터 딕셔너리 구성
+        call_params: Dict[str, Any] = {
+            "model": DEFAULT_MODEL,
+            "messages": self.messages,
+            "temperature": DEFAULT_TEMPERATURE,
+        }
+        
+        # 검색 기능 활성화 시 도구 추가
+        if self.enable_search and self.tools:
+            call_params["tools"] = self.tools
+            call_params["tool_choice"] = "auto"  # LLM이 자동 판단
+            logger.debug(f"도구 포함 API 호출 (도구 개수: {len(self.tools)})")
+        
+        # API 호출 및 응답 반환
+        response = self.client.chat.completions.create(**call_params)
+        return response
+    
+    def _execute_tool(self, function_name: str, arguments: dict) -> str:
+        """
+        지정된 도구를 실행하고 결과를 반환합니다.
+        
+        Args:
+            function_name: 실행할 도구 이름
+            arguments: 도구에 전달할 인자 딕셔너리
+        
+        Returns:
+            str: 도구 실행 결과 (LLM이 이해할 수 있는 형식)
+                - 성공: format_for_llm() 결과 (마크다운 문자열)
+                - 실패: JSON 문자열 {"error": "에러 메시지"}
+        """
+        try:
+            # 1. search_web 도구 처리
+            if function_name == "search_web":
+                query = arguments.get("query", "")
+                search_depth = arguments.get("search_depth", "basic")
+                
+                # 쿼리 검증
+                if not query:
+                    return json.dumps({"error": "검색어가 비어있습니다."})
+                
+                # SearchAgent가 없으면 에러 반환
+                if not self.search_agent:
+                    return json.dumps({"error": "검색 기능이 비활성화되어 있습니다."})
+                
+                # SearchAgent로 검색 실행
+                search_result = self.search_agent.search(
+                    query=query,
+                    search_depth=search_depth
+                )
+                
+                # LLM용 포맷으로 변환
+                formatted = self.search_agent.format_for_llm(search_result)
+                
+                logger.info(
+                    f"검색 완료: {search_result.result_count}개 결과, "
+                    f"{search_result.search_time:.2f}초"
+                )
+                
+                return formatted
+            
+            # 2. 알 수 없는 도구 처리
+            else:
+                logger.warning(f"알 수 없는 도구: {function_name}")
+                return json.dumps({"error": f"알 수 없는 도구: {function_name}"})
+        
+        # 3. 예외 처리
+        except Exception as e:
+            logger.error(f"도구 실행 실패 ({function_name}): {str(e)}", exc_info=True)
+            return json.dumps({"error": f"도구 실행 실패: {str(e)}"})
+    
+    def _handle_tool_calls(self, message) -> str:
+        """
+        LLM이 요청한 도구 호출을 처리합니다.
+        
+        1. Assistant의 도구 호출 요청을 메시지에 저장
+        2. 각 도구를 실행하고 결과를 메시지에 추가
+        3. 도구 결과를 포함하여 API를 다시 호출
+        4. 최종 응답을 반환
+        
+        Args:
+            message: OpenAI API 응답의 message 객체 (tool_calls 포함)
+                - message.content: 텍스트 응답 (있을 수도 없을 수도 있음)
+                - message.tool_calls: 도구 호출 리스트
+        
+        Returns:
+            str: 도구 결과를 반영한 최종 AI 응답
+        """
+        # 1. Assistant 메시지 저장 (tool_calls 포함)
+        assistant_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": message.content,  # None일 수 있음
+            "tool_calls": [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments
+                    }
+                }
+                for tc in message.tool_calls
+            ]
+        }
+        self.messages.append(assistant_msg)
+        
+        # 2. 각 도구 호출 처리
+        for tool_call in message.tool_calls:
+            function_name = tool_call.function.name
+            arguments = json.loads(tool_call.function.arguments)
+            
+            logger.info(f"도구 실행: {function_name}({arguments})")
+            
+            # 도구 실행
+            result = self._execute_tool(function_name, arguments)
+            
+            # 결과를 메시지에 추가 (tool role)
+            self.messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": result
+            })
+        
+        # 3. 도구 결과 포함하여 API 재호출
+        final_response = self._call_api_with_tools()
+        final_content = final_response.choices[0].message.content
+        
+        # 4. 최종 응답 저장 및 반환
+        self.messages.append({
+            "role": "assistant",
+            "content": final_content
+        })
+        return final_content
+    
     def chat(self, user_input: str, max_retries: int = MAX_RETRIES) -> str:
         """사용자 입력을 받아 AI 응답을 반환합니다.
         
@@ -415,42 +609,38 @@ class ConversationManager:
         self.message_count += 1
         logger.info(f"사용자 메시지 추가 (총 {self.message_count}개, 상태: {self.state}): {user_message[:50]}...")
         
-        # 3단계: 상태에 따라 다른 설정으로 OpenAI API 호출
-        # 상태에 따라 temperature와 max_tokens를 다르게 설정
-        if self.state == "researching":
-            # 리서치 모드: 더 정확하고 상세한 정보를 위해 낮은 temperature, 더 많은 토큰
-            temperature = RESEARCH_TEMPERATURE
-            max_tokens = RESEARCH_MAX_TOKENS
-            logger.debug(f"리서치 모드 설정: temperature={temperature}, max_tokens={max_tokens}")
-        else:
-            # 일반 응답 모드: 기본 설정 사용
-            temperature = DEFAULT_TEMPERATURE
-            max_tokens = MAX_TOKENS
-            logger.debug(f"일반 응답 모드 설정: temperature={temperature}, max_tokens={max_tokens}")
-        
-        # API 호출하여 응답 생성 (재시도 로직 포함)
-        assistant_message: str = self._call_api_with_retry(
-            messages=self.messages,
-            temperature=temperature,
-            max_retries=max_retries,
-            max_tokens=max_tokens
-        )
-        
-        # 4단계: AI 응답을 messages 리스트에 추가
-        # 대화 히스토리에 AI 응답을 추가하여 다음 대화에서 참조 가능하도록 함
-        self.messages.append({
-            "role": "assistant",
-            "content": assistant_message
-        })
-        self.message_count += 1
-        logger.info(f"AI 응답 추가 (총 {self.message_count}개): {assistant_message[:50]}...")
-        
-        # 5단계: AI 응답 텍스트 반환
-        # 응답 완료 후 상태를 idle로 변경 (다음 입력 대기)
-        self.state = "idle"
-        logger.debug(f"응답 완료, 상태 변경: responding -> idle")
-        
-        return assistant_message
+        # 3단계: 도구 포함하여 OpenAI API 호출
+        try:
+            # 도구 포함하여 API 호출
+            response = self._call_api_with_tools()
+            message = response.choices[0].message
+            
+            # 도구 호출 확인 및 처리
+            if message.tool_calls and len(message.tool_calls) > 0:
+                logger.info(f"도구 호출 감지: {len(message.tool_calls)}개")
+                result = self._handle_tool_calls(message)
+            else:
+                # 일반 응답
+                result = message.content
+                self.messages.append({
+                    "role": "assistant",
+                    "content": result
+                })
+            
+            # 4단계: 메시지 카운트 증가 및 상태 업데이트
+            self.message_count += 1
+            logger.info(f"AI 응답 추가 (총 {self.message_count}개): {result[:50] if result else 'None'}...")
+            
+            # 5단계: 응답 완료 후 상태를 idle로 변경 (다음 입력 대기)
+            self.state = "idle"
+            logger.debug(f"응답 완료, 상태 변경: {self.state}")
+            
+            return result
+            
+        except Exception as e:
+            self.state = "idle"
+            logger.error(f"응답 생성 실패: {str(e)}", exc_info=True)
+            raise
     
     def get_messages(self) -> List[MessageDict]:
         """대화 히스토리를 반환합니다.
@@ -497,6 +687,41 @@ class ConversationManager:
             if msg["role"] in ["user", "assistant"]
         ]
     
+    # ============================================================================
+    # 검색 관련 메서드 (2주차 추가)
+    # ============================================================================
+    
+    def get_last_search_sources(self) -> List[str]:
+        """
+        마지막 검색의 출처 목록을 반환합니다.
+        
+        Returns:
+            List[str]: 출처 URL 목록, 검색 기록 없으면 빈 리스트
+        """
+        if self.search_agent:
+            return self.search_agent.get_sources()
+        return []
+    
+    def get_search_count(self) -> int:
+        """
+        총 검색 횟수를 반환합니다.
+        
+        Returns:
+            int: 검색 횟수
+        """
+        if self.search_agent:
+            return self.search_agent.get_search_count()
+        return 0
+    
+    def is_search_enabled(self) -> bool:
+        """
+        검색 기능 활성화 여부를 반환합니다.
+        
+        Returns:
+            bool: 검색 기능 활성화 여부
+        """
+        return self.enable_search
+    
     def clear_history(self) -> None:
         """대화 히스토리를 초기화합니다.
         
@@ -514,7 +739,12 @@ class ConversationManager:
         self.message_count = 0
         # [변경] 대화 상태 관리 기능 추가 - 히스토리 초기화 시 상태도 초기화
         self.state = "idle"
-        logger.info("대화 히스토리가 초기화되었습니다. (상태: idle)")
+        
+        # 검색 히스토리도 초기화
+        if self.search_agent:
+            self.search_agent.clear_history()
+        
+        logger.info("대화 히스토리 초기화됨")
     
     def summarize_conversation(self) -> str:
         """현재 대화 히스토리를 요약합니다.
@@ -620,7 +850,10 @@ class ConversationManager:
                 "timestamp": datetime.now().isoformat(),
                 "messages": self.messages,
                 "message_count": self.message_count,
-                "state": self.state
+                "state": self.state,
+                # 검색 관련 정보 추가
+                "search_enabled": self.enable_search,
+                "search_count": self.get_search_count()
             }
             
             # JSON 파일로 저장
